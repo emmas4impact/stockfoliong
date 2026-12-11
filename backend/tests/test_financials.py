@@ -45,7 +45,8 @@ class FinancialsTests(unittest.TestCase):
                 ("UHREIT", "Property", 1, .1, 0), ("SFSREIT", "Property", 2, .2, 0),
                 ("UPDCREIT", "Property", 3, .3, 0), ("UNMATCHED", "Banks", 1, .1, 0),
             ]:
-                db.add(Stock(symbol=symbol, sector=sector, last_price=10, open_price=10))
+                # Valuation eligibility must not depend on intraday/open prices.
+                db.add(Stock(symbol=symbol, sector=sector, last_price=10, open_price=None))
                 db.add(FundamentalObservation(observation_key=symbol, stock_symbol=symbol,
                     source="ngxpulse", observed_at=now, inputs={"fundamentals": {
                         "pe_ratio": pe, "pb_ratio": pb, "updated_at": (now-timedelta(days=age)).isoformat()}}))

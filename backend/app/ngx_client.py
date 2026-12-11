@@ -206,10 +206,15 @@ def normalize_stock(raw: dict[str, Any], source: str) -> dict[str, Any] | None:
     raw_absolute_change = _finite_quote_number(
         _first(raw, ["Change", "change", "change_amount", "changeAmount", "price_change", "absolute_change"])
     )
+    # The NGX statistics/ticker endpoint calls its naira delta PercChange.
+    # Example: Value=152, PercChange=-16.8 implies previous close=168.8,
+    # not 152 / (1 - 0.168). This mapping is specific to the doclib adapter.
+    if source == "ngx_doclib" and raw_absolute_change is None:
+        raw_absolute_change = _finite_quote_number(_first(raw, ["PercChange"]))
     # Do not infer a baseline from an unverified generic change_percent: a
     # mislabelled naira delta would produce a plausible but false daily return.
     official_percent = _finite_quote_number(
-        _first(raw, ["PercChange"] if source == "ngx_doclib" else ["official_change_percent"])
+        _first(raw, ["official_change_percent"])
     )
     open_price = _finite_quote_number(_first(raw, ["Open", "open", "open_price"]), positive=True)
     if previous_close is None and raw_absolute_change is not None:

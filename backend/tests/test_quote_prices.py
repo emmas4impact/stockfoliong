@@ -107,7 +107,26 @@ class QuotePriceTests(unittest.TestCase):
         quote = normalize_stock({"SYMBOL": "CUTIX", "Value": "3.00", "PercChange": "2"},
                                 "ngx_doclib")
         self.assertEqual(quote["last_price"], 3)
-        self.assertAlmostEqual(quote["percent_change"], 2)
+        self.assertEqual(quote["change"], 2)
+        self.assertEqual(quote["previous_close"], 1)
+        self.assertAlmostEqual(quote["percent_change"], 200)
+
+    def test_doclib_percchange_is_naira_not_percentage(self):
+        # Public statistics/ticker response observed 2026-12-11.
+        for symbol, price, delta, previous in [
+            ("NGXGROUP", 152, -16.8, 168.8),
+            ("JAIZBANK", 7.15, .65, 6.5),
+            ("CONHALLPLC", 6.98, .21, 6.77),
+        ]:
+            with self.subTest(symbol=symbol):
+                quote = normalize_stock({"SYMBOL": symbol, "Value": price,
+                                         "PercChange": delta}, "ngx_doclib")
+                self.assertAlmostEqual(quote["previous_close"], previous)
+                self.assertAlmostEqual(quote["change"], delta)
+                self.assertAlmostEqual(quote["percent_change"], delta / previous * 100)
+        kobo = normalize_stock({"symbol": "NGXGROUP", "current_price": 152,
+                                "previous_close": 168.8, "change_percent": -16.8}, "ngxpulse")
+        self.assertAlmostEqual(kobo["percent_change"], -9.952606635)
 
     def test_currency_deltas_cannot_override_price_based_percentages(self):
         # Illustrative previous closes, not verified historical market quotes.

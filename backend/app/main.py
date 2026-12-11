@@ -30,6 +30,7 @@ from .ngx_client import (
     fetch_stock_logo,
 )
 from .push import PushDeliveryError, dispatch_market_price_alerts, remove_push_token, send_push_message, upsert_push_token
+from .quote_math import standard_daily_price_change
 from .schemas import (
     AccountDeleteRequest,
     AccountDeletionRequestCreate,
@@ -171,13 +172,10 @@ def stock_history_needs_backfill(
 
 
 def intraday_leader_payload(stock: Stock) -> dict | None:
-    current_price = float(stock.last_price) if stock.last_price is not None else None
-    opening_price = float(stock.open_price) if stock.open_price is not None else None
-    if current_price is None or opening_price is None or opening_price <= 0:
+    daily_change = standard_daily_price_change(stock.last_price, stock.previous_close)
+    if daily_change is None:
         return None
-
-    change = current_price - opening_price
-    percent_change = (change / opening_price) * 100
+    change, percent_change = daily_change
     try:
         payload = StockOut.model_validate(stock).model_dump()
     except ValidationError as exc:
@@ -189,13 +187,10 @@ def intraday_leader_payload(stock: Stock) -> dict | None:
 
 
 def intraday_leader_payload_from_dict(stock: dict) -> dict | None:
-    current_price = float(stock["last_price"]) if stock.get("last_price") is not None else None
-    opening_price = float(stock["open_price"]) if stock.get("open_price") is not None else None
-    if current_price is None or opening_price is None or opening_price <= 0:
+    daily_change = standard_daily_price_change(stock.get("last_price"), stock.get("previous_close"))
+    if daily_change is None:
         return None
-
-    change = current_price - opening_price
-    percent_change = (change / opening_price) * 100
+    change, percent_change = daily_change
     try:
         payload = StockOut.model_validate(stock).model_dump()
     except ValidationError as exc:
@@ -212,14 +207,15 @@ def market_leaders_payload(db: Session, limit: int) -> dict:
     try:
         stocks = db.scalars(
             select(Stock)
-            .where(Stock.last_price.is_not(None), Stock.open_price.is_not(None))
+            .where(Stock.last_price.is_not(None))
             .order_by(Stock.symbol)
         ).all()
     except SQLAlchemyError as exc:
         logger.warning("market_leaders: stock query failed (%s); using live fallback only.", exc)
+        db.rollback()
         stocks = []
     ranked = [payload for stock in stocks if (payload := intraday_leader_payload(stock)) is not None]
-    if len(ranked) < max(2, limit):
+    if not stocks:
         try:
             live_ranked = [
                 payload
@@ -235,10 +231,12 @@ def market_leaders_payload(db: Session, limit: int) -> dict:
         key=lambda item: (float(item.get("percent_change") or 0), str(item.get("symbol") or "")),
         reverse=True,
     )
+    # Match the UI's two-decimal precision without rounding the ranking itself.
+    # Do not fill either list with unchanged or visually zero-change quotes.
     return {
-        "top_movers": ranked[:limit],
+        "top_movers": [item for item in ranked if round(item["percent_change"], 2) > 0][:limit],
         "top_losers": sorted(
-            ranked,
+            [item for item in ranked if round(item["percent_change"], 2) < 0],
             key=lambda item: (float(item.get("percent_change") or 0), str(item.get("symbol") or "")),
         )[:limit],
     }
@@ -278,7 +276,7 @@ def market_ideas_payload(db: Session, limit: int) -> dict:
         stocks = list(
             db.scalars(
                 select(Stock)
-                .where(Stock.last_price.is_not(None), Stock.open_price.is_not(None))
+                .where(Stock.last_price.is_not(None))
                 .order_by(Stock.symbol)
             ).all()
         )

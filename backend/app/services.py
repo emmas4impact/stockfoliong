@@ -232,7 +232,9 @@ def _sync_stocks(db: Session, include_history: bool) -> tuple[str, int, int, str
             return "database_cache", 0, 0, "warning", message
 
     enrichment_message = None
-    if source == "ngxpulse":
+    # Quote fallback is independent of the fundamentals endpoint/cache. A
+    # failed Kobo price request must not stop successful valuation refreshes.
+    if settings.ngxpulse_enabled and source in {"ngxpulse", "ngx_doclib"}:
         try:
             with _sync_stage("fundamentals"):
                 fundamentals, received = _fundamentals_for_sync(db)
@@ -267,7 +269,11 @@ def _sync_stocks(db: Session, include_history: bool) -> tuple[str, int, int, str
     with _sync_stage("save_prices"):
         for stock_data in stocks:
             stock = upsert_stock(db, stock_data)
-            record_observation(db, stock_data)
+            # Doclib omits sectors. Retain known classification metadata, but
+            # never carry old quote prices or P/E into a new observation.
+            observation_data = dict(stock_data)
+            observation_data["sector"] = stock_data.get("sector") or stock.sector
+            record_observation(db, observation_data)
             if include_history and (settings.ngxpulse_enabled or stock.ngx_id):
                 history_count += upsert_stock_history(
                     db,

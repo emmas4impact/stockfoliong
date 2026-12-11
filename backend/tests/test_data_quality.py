@@ -126,7 +126,8 @@ class DataQualityTests(unittest.TestCase):
                 self.db.add(Stock(symbol=symbol, sector=sector, open_price=1, last_price=1))
                 self.observation(symbol, inputs={"sector": sector, "pe_ratio": value, "fundamentals": {
                     "pe_ratio": value, "pb_ratio": value, "updated_at": self.now.isoformat()}})
-        # A current ratio without an opening quote participates in P/E scoring, not home signals.
+        # Opening prices are not required for valuation comparisons. Trusts
+        # still remain excluded from the company-share signal universe.
         self.db.add(Stock(symbol="NREIT", sector="property", last_price=1))
         self.observation("NREIT", inputs={"sector": "property", "pe_ratio": 5, "fundamentals": {
             "pe_ratio": 5, "pb_ratio": 5, "updated_at": self.now.isoformat()}})
@@ -142,7 +143,7 @@ class DataQualityTests(unittest.TestCase):
         self.assertEqual(preview["company_signals_before"], 6)
         self.assertEqual(preview["company_signals_after"], 4)
         self.assertIn({"symbol": "NREIT", "instrument_class": "fund_or_trust"}, preview["excluded_scored_instruments"])
-        self.assertNotIn("NREIT", preview["excluded_signal_symbols"])
+        self.assertIn("NREIT", preview["excluded_signal_symbols"])
 
     def test_stale_unknown_invalid_and_future_metadata(self):
         cases = {

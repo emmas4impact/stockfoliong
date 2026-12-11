@@ -169,7 +169,7 @@ def data_quality_report(db, now=None):
     equities = [r for r in rows if r["instrument_class"] == "company_share"]
     unverified = [r["symbol"] for r in rows if r["instrument_class"] == "unverified"]
     # Mirror the home screen's quote eligibility, but compare before its per-label display limit.
-    quoted = [s for s in stocks if s.last_price is not None and s.open_price is not None]
+    quoted = [s for s in stocks if s.last_price is not None]
     companies = [s for s in quoted if instrument_class(s.symbol) == "company_share"]
     old_signals, _ = sector_signals(quoted, home_snapshots, legacy_mixed=True)
     live_signals, _ = sector_signals(quoted, home_snapshots)

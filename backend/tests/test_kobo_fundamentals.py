@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from backend.app import ngx_client, services
 from backend.app.database import Base
 from backend.app.financials import get_financials
+from backend.app.main import market_ideas_payload
 from backend.app.models import Stock, StockAnalysis, SyncLog
 
 
@@ -71,6 +72,36 @@ class KoboSyncTests(unittest.TestCase):
         self.assertEqual(float(self.db.get(Stock, "GTCO").last_price), 119.84)
         warning = self.db.scalar(select(SyncLog).where(SyncLog.source == "kobo_fundamentals"))
         self.assertEqual(warning.status, "warning")
+
+    def test_doclib_price_fallback_still_refreshes_kobo_valuation_signals(self):
+        now = datetime.now(timezone.utc).isoformat()
+        symbols = ["GTCO", "UBA", "FCMB", "ACCESSCORP"]
+        rows = [{"symbol": symbol, "pe_ratio": 5.24 if symbol == "GTCO" else 8,
+                 "pb_ratio": 1.19 if symbol == "GTCO" else 2,
+                 "eps": 21.39, "updated_at": now} for symbol in symbols]
+        self.get.return_value.json.return_value = {"success": True, "fundamentals": rows}
+        # Doclib has no sector metadata; retain the stored sector when syncing.
+        self.db.add_all([Stock(symbol=s, sector="Financial Services") for s in symbols])
+        self.db.commit()
+        quotes = [ngx_client.normalize_stock({"SYMBOL": s, "Value": 111.9,
+                                              "PercChange": 0}, "ngx_doclib") for s in symbols]
+        with patch("backend.app.services.fetch_all_stocks_from_ngx", return_value=quotes):
+            result = services.sync_stocks(self.db)
+        self.assertEqual(result[0], "ngx_doclib")
+        self.get.assert_called_once()
+        valuation = get_financials(self.db, "GTCO").valuation
+        self.assertEqual(valuation.pe_ratio, 5.24)
+        self.assertEqual(valuation.pb_ratio, 1.19)
+        self.assertEqual(valuation.freshness, "current")
+        with patch("backend.app.main.get_cached_company_news", return_value=[]):
+            signals = market_ideas_payload(self.db, 5)["valuation_signals"]
+        self.assertEqual(next(s for s in signals if s["symbol"] == "GTCO")["signal"], "Buy")
+        result = self.db.scalar(select(StockAnalysis).where(StockAnalysis.stock_symbol == "GTCO")).result
+        self.assertIsNotNone(result["scores"]["valuation"])
+        # Repeated price fallback reuses the saved fundamentals, not provider calls.
+        with patch("backend.app.services.fetch_all_stocks_from_ngx", return_value=quotes):
+            services.sync_stocks(self.db)
+        self.get.assert_called_once()
 
     def test_rejects_invalid_envelope(self):
         self.get.return_value.json.return_value = {"success": False, "fundamentals": []}
