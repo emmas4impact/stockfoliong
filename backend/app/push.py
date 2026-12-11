@@ -6,15 +6,20 @@ from datetime import date, datetime, time, timedelta, timezone
 import requests
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2 import service_account
-from sqlalchemy import desc, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .models import ApiCache, MarketStatus, PushDeviceToken, Stock, SyncLog, User
+from .quote_math import daily_price_change
 from .settings import Settings
 
 
 logger = logging.getLogger("stockfoliong")
 FCM_SCOPES = ["https://www.googleapis.com/auth/firebase.messaging"]
+# This is an alert safety check, not a clamp on prices or investment returns.
+# Exceptional moves need verified reference-price/event data before alerting.
+STANDARD_DAILY_ALERT_LIMIT_PERCENT = 10.0
+DAILY_ALERT_ROUNDING_TOLERANCE = 0.005
 
 
 class PushDeliveryError(RuntimeError):
@@ -388,13 +393,22 @@ def dispatch_market_price_alerts(db: Session, settings: Settings) -> dict[str, i
 
     movers = db.scalars(
         select(Stock)
-        .where(Stock.last_price.is_not(None), Stock.percent_change.is_not(None))
-        .order_by(desc(Stock.percent_change), Stock.symbol)
+        .where(Stock.last_price.is_not(None))
+        .order_by(Stock.symbol)
     ).all()
     for stock in movers:
-        change_percent = float(stock.percent_change or 0)
-        current_price = float(stock.last_price or 0)
-        if current_price <= 0 or abs(change_percent) < threshold:
+        # Recompute even for old rows: previously imported percentages may be
+        # currency changes, and must not reach a notification with a % suffix.
+        daily_change = daily_price_change(stock.last_price, stock.previous_close)
+        if daily_change is None:
+            continue
+        change_percent = daily_change[1]
+        current_price = float(stock.last_price)
+        if abs(change_percent) > STANDARD_DAILY_ALERT_LIMIT_PERCENT + DAILY_ALERT_ROUNDING_TOLERANCE:
+            logger.warning("Skipping unverified out-of-band daily price alert for %s: %.4f%%",
+                           stock.symbol, change_percent)
+            continue
+        if abs(change_percent) < threshold:
             continue
 
         source = f"market_stock_push:{today}:{stock.symbol}"

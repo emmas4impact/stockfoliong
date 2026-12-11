@@ -11,6 +11,7 @@ from urllib.parse import unquote, urlparse
 import requests
 
 from .settings import get_settings
+from .quote_math import daily_price_change
 
 
 class NgxFetchError(Exception):
@@ -83,6 +84,13 @@ def _number(value: Any) -> float | None:
         return float(cleaned)
     except ValueError:
         return None
+
+
+def _finite_quote_number(value: Any, *, positive: bool = False) -> float | None:
+    number = None if isinstance(value, bool) else _number(value)
+    if number is None or not math.isfinite(number) or (positive and number <= 0):
+        return None
+    return number
 
 
 def _ngxpulse_headers() -> dict[str, str]:
@@ -192,32 +200,23 @@ def normalize_stock(raw: dict[str, Any], source: str) -> dict[str, Any] | None:
             break
     if last_price is None:
         return None
-    previous_close = _number(_first(raw, ["previous_close", "previousClose", "pclose", "prevClose"]))
-    raw_absolute_change = _number(
+    previous_close = _finite_quote_number(
+        _first(raw, ["previous_close", "previousClose", "pclose", "prevClose"]), positive=True
+    )
+    raw_absolute_change = _finite_quote_number(
         _first(raw, ["Change", "change", "change_amount", "changeAmount", "price_change", "absolute_change"])
     )
-    raw_percent_change = _number(
-        _first(
-            raw,
-            [
-                "PercChange",
-                "percent_change",
-                "change_percent",
-                "changePercent",
-                "percentageChange",
-                "Change %",
-                "pct_change",
-            ],
-        )
+    # Do not infer a baseline from an unverified generic change_percent: a
+    # mislabelled naira delta would produce a plausible but false daily return.
+    official_percent = _finite_quote_number(
+        _first(raw, ["PercChange"] if source == "ngx_doclib" else ["official_change_percent"])
     )
-    open_price = _number(_first(raw, ["Open", "open", "open_price"]))
-    if previous_close in (None, 0) and last_price not in (None, 0) and raw_percent_change is not None:
-        previous_close = last_price / (1 + (raw_percent_change / 100)) if raw_percent_change != -100 else None
-    if previous_close in (None, 0) and last_price is not None and raw_absolute_change is not None:
-        derived_previous_close = last_price - raw_absolute_change
-        if derived_previous_close > 0:
-            previous_close = derived_previous_close
-    if open_price in (None, 0) and previous_close not in (None, 0):
+    open_price = _finite_quote_number(_first(raw, ["Open", "open", "open_price"]), positive=True)
+    if previous_close is None and raw_absolute_change is not None:
+        previous_close = _finite_quote_number(last_price - raw_absolute_change, positive=True)
+    if previous_close is None and official_percent is not None and official_percent > -100:
+        previous_close = _finite_quote_number(last_price / (1 + official_percent / 100), positive=True)
+    if open_price is None and previous_close is not None:
         open_price = previous_close
     high_price = _number(_first(raw, ["High", "high", "high_price", "dayHigh"]))
     low_price = _number(_first(raw, ["Low", "low", "low_price", "dayLow"]))
@@ -254,21 +253,7 @@ def normalize_stock(raw: dict[str, Any], source: str) -> dict[str, Any] | None:
         )
     )
 
-    reference_price = previous_close if previous_close not in (None, 0) else open_price
-    computed_change: float | None = None
-    computed_percent_change: float | None = None
-    if last_price is not None and reference_price not in (None, 0):
-        computed_change = last_price - reference_price
-        computed_percent_change = (computed_change / reference_price) * 100
-    if raw_absolute_change is not None and reference_price not in (None, 0):
-        computed_change = raw_absolute_change
-        computed_percent_change = (computed_change / reference_price) * 100
-    if raw_percent_change is not None:
-        computed_percent_change = raw_percent_change
-        if computed_change is None and reference_price not in (None, 0):
-            computed_change = reference_price * (raw_percent_change / 100)
-    elif last_price is not None and reference_price not in (None, 0):
-        computed_change = last_price - reference_price
+    daily_change = daily_price_change(last_price, previous_close)
 
     return {
         "symbol": symbol_text,
@@ -293,12 +278,8 @@ def normalize_stock(raw: dict[str, Any], source: str) -> dict[str, Any] | None:
                 else None
             )
         ),
-        "change": computed_change if computed_change is not None else raw_absolute_change,
-        "percent_change": (
-            computed_percent_change
-            if computed_percent_change is not None
-            else raw_percent_change
-        ),
+        "change": daily_change[0] if daily_change is not None else None,
+        "percent_change": daily_change[1] if daily_change is not None else None,
         "margin": margin,
         "source": source,
     }

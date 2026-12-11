@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from backend.app.database import Base
 from backend.app.models import Stock, StockPrice
 from backend.app.ngx_client import NgxFetchError, normalize_stock
+from backend.app.quote_math import daily_price_change
 from backend.app.services import holding_to_dict, price_holdings, upsert_daily_stock_snapshot, upsert_stock
 
 
@@ -106,4 +107,75 @@ class QuotePriceTests(unittest.TestCase):
         quote = normalize_stock({"SYMBOL": "CUTIX", "Value": "3.00", "PercChange": "2"},
                                 "ngx_doclib")
         self.assertEqual(quote["last_price"], 3)
-        self.assertEqual(quote["percent_change"], 2)
+        self.assertAlmostEqual(quote["percent_change"], 2)
+
+    def test_currency_deltas_cannot_override_price_based_percentages(self):
+        # Illustrative previous closes, not verified historical market quotes.
+        cases = [("DANGCEM", 1190.7, 1323, -132.3),
+                 ("BUACEMENT", 270, 298, -28),
+                 ("DANGREF", 532, 555, -23),
+                 ("HBMNG", 329, 335, -6)]
+        for symbol, current, previous, bad_percent in cases:
+            with self.subTest(symbol=symbol):
+                quote = normalize_stock({"symbol": symbol, "current_price": current,
+                                         "previous_close": previous, "change_percent": bad_percent,
+                                         "official_change_percent": bad_percent,
+                                         "change": 999, "open_price": current}, "ngxpulse")
+                self.assertAlmostEqual(quote["change"], current - previous)
+                self.assertAlmostEqual(quote["percent_change"], (current - previous) / previous * 100)
+                self.assertLessEqual(abs(quote["percent_change"]), 10)
+
+    def test_absolute_change_precedes_official_percent_when_close_missing(self):
+        quote = normalize_stock({"symbol": "DANGCEM", "current_price": 1190.7,
+                                 "change": -132.3, "change_percent": -132.3,
+                                 "official_change_percent": -6}, "ngxpulse")
+        self.assertAlmostEqual(quote["previous_close"], 1323)
+        self.assertAlmostEqual(quote["percent_change"], -10)
+
+    def test_only_explicit_official_percentage_can_supply_missing_baseline(self):
+        for percent in (-132.3, -28, -6, 6, 28):
+            quote = normalize_stock({"symbol": "TEST", "price": 94,
+                                     "change_percent": percent, "open_price": 90}, "ngxpulse")
+            self.assertIsNone(quote["previous_close"])
+            self.assertIsNone(quote["change"])
+            self.assertIsNone(quote["percent_change"])
+        quote = normalize_stock({"symbol": "TEST", "price": 94,
+                                 "official_change_percent": -6, "change_percent": 100}, "ngxpulse")
+        self.assertAlmostEqual(quote["previous_close"], 100)
+        self.assertAlmostEqual(quote["percent_change"], -6)
+
+    def test_invalid_baselines_and_official_percentages_are_not_daily_returns(self):
+        for invalid in (None, "", "NaN", "inf", "-inf", True, False, 0, -1):
+            with self.subTest(invalid=invalid):
+                quote = normalize_stock({"symbol": "TEST", "price": 100,
+                                         "previous_close": invalid, "open_price": invalid}, "ngxpulse")
+                self.assertIsNone(quote["previous_close"])
+                self.assertIsNone(quote["percent_change"])
+                self.assertIsNone(daily_price_change(100, invalid))
+                self.assertIsNone(daily_price_change(invalid, 100))
+        for invalid in (-100, -132.3, "NaN", "inf", True):
+            quote = normalize_stock({"symbol": "TEST", "price": 100,
+                                     "official_change_percent": invalid}, "ngxpulse")
+            self.assertIsNone(quote["previous_close"])
+            self.assertIsNone(quote["percent_change"])
+        self.assertIsNone(daily_price_change(1e308, 1e-308))
+
+    def test_price_based_returns_are_not_clamped(self):
+        quote = normalize_stock({"symbol": "TEST", "price": 150,
+                                 "previous_close": 100, "change_percent": 10}, "ngxpulse")
+        self.assertEqual(quote["percent_change"], 50)
+
+    def test_sync_repairs_stored_percentage_without_changing_holdings_return(self):
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine, tables=[Stock.__table__])
+        with Session(engine) as db:
+            upsert_stock(db, {"symbol": "DANGCEM", "last_price": 1190.7,
+                              "previous_close": 1323, "percent_change": -132.3})
+            stock = upsert_stock(db, normalize_stock({"symbol": "DANGCEM", "price": 1190.7,
+                                 "previous_close": 1323, "change_percent": -132.3}, "ngxpulse"))
+            db.refresh(stock)
+            self.assertAlmostEqual(float(stock.percent_change), -10)
+            holding = holding_to_dict(SimpleNamespace(stock=stock, stock_symbol=stock.symbol,
+                                      quantity=10, avg_purchase_price=500, notes=None))
+            self.assertAlmostEqual(holding["profit_loss_percent"], 138.14)
