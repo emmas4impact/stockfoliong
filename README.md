@@ -205,6 +205,30 @@ cd flutter_app && flutter analyze
 cd flutter_app && flutter test
 ```
 
+## Fixed Income
+
+Home includes a Treasury bills and bonds preview; Stocks also links to the
+Fixed income screen. The shared Flutter screen supports web, Android and iOS.
+It displays CBN Treasury-bill auction results and NGX bonds with issuer search,
+type/currency filters, maturity dates, and source links. Coupon rates are not
+substituted for missing yields. Non-T-bill auctions are not shown as Treasury
+bills, and monetary auction amounts are omitted because the provider does not
+declare their units.
+
+`GET /market/fixed-income` requires sign-in and reads only the existing
+`api_cache` table. With `ENABLE_BACKGROUND_STOCK_SYNC=true` and the existing
+`NGXPULSE_API_KEY`, an independent worker refreshes both Kobo feeds every
+30 minutes. Failed refreshes retain the last successful snapshot, marked stale;
+publication time and fetch time are stored separately. No new schema migration
+is needed. Deploy the API first, then rebuild web and mobile clients.
+
+For a manual refresh from the API service shell (the same 30-minute backoff
+applies):
+
+```bash
+python -m scripts.sync_fixed_income
+```
+
 ## Hosting Suggestions
 
 As of 2026-04-22, these are practical cheap/free options:

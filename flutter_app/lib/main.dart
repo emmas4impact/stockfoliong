@@ -23,6 +23,7 @@ import 'profile_image_picker_stub.dart'
 import 'stock_logo_assets.dart';
 import 'sector_valuation.dart';
 import 'financials.dart';
+import 'fixed_income.dart';
 import 'web_idle_timeout.dart';
 import 'mobile_updates.dart';
 import 'biometric_session.dart';
@@ -1073,6 +1074,13 @@ class ApiClient {
     return MarketIdeasBundle.fromJson(
       jsonDecode(response.body) as Map<String, dynamic>,
     );
+  }
+
+  Future<FixedIncomeBundle> fixedIncome() async {
+    final response = await _client.get(_uri('/market/fixed-income'), headers: _headers)
+        .timeout(const Duration(seconds: 12));
+    _expect(response, 200);
+    return FixedIncomeBundle.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
   }
 
   Future<Stock> stock(String symbol) async {
@@ -4198,6 +4206,7 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
+  late Future<FixedIncomeBundle> fixedIncomeFuture = widget.api.fixedIncome();
   late Future<List<Holding>> holdingsFuture = widget.api.holdings();
   late Future<MarketLeaders> leadersFuture = widget.api.marketLeaders();
   late Future<MarketIdeasBundle> ideasFuture = widget.api.marketIdeas();
@@ -4230,6 +4239,7 @@ class _HomeScreenState extends State<HomeScreen> {
       holdingsFuture = widget.api.holdings();
       leadersFuture = widget.api.marketLeaders();
       ideasFuture = widget.api.marketIdeas();
+      fixedIncomeFuture = widget.api.fixedIncome();
       newsFuture = widget.api.marketNews();
       offersFuture = widget.api.publicOffers();
     });
@@ -4340,6 +4350,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 },
               ),
               const SizedBox(height: 16),
+              FixedIncomePreview(future: fixedIncomeFuture, load: widget.api.fixedIncome),
+              const SizedBox(height: 20),
               FutureBuilder<MarketIdeasBundle>(
                 future: ideasFuture,
                 builder: (context, ideasSnapshot) {
@@ -6088,6 +6100,11 @@ class _StocksScreenState extends State<StocksScreen> {
   Widget build(BuildContext context) {
     return Column(
       children: [
+        Align(alignment: Alignment.centerRight, child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          child: TextButton.icon(onPressed: () => openFixedIncome(context, widget.api.fixedIncome),
+            icon: const Icon(Icons.account_balance_outlined), label: const Text('Treasury bills & bonds')),
+        )),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
           child: Row(

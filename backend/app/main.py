@@ -20,6 +20,7 @@ from .analysis import latest_observations, score_observation
 from .data_quality import data_quality_report
 from .models import FinancialStatement, StockAnalysis, StockLogo
 from .financials import FinancialsOut, StatementInput, get_financials, home_valuations
+from .fixed_income import REFRESH_SECONDS, fixed_income_snapshot, refresh_fixed_income
 from .legal import render_account_deletion_html, render_privacy_policy_html
 from .models import AccountDeletionRequest, PortfolioHolding, PushDeviceToken, Stock, StockPrice, User
 from .notifications import portfolio_report_pdf, send_email
@@ -96,6 +97,7 @@ from .settings import get_settings
 settings = get_settings()
 logger = logging.getLogger("ngx_dash")
 stock_sync_task: asyncio.Task | None = None
+fixed_income_task: asyncio.Task | None = None
 app = FastAPI(title=settings.app_name)
 app.add_middleware(
     CORSMiddleware,
@@ -564,6 +566,13 @@ def resolve_history_window(
     return today - relativedelta(months=months), None
 
 
+async def background_fixed_income_loop() -> None:
+    while True:
+        with SessionLocal() as db:
+            await asyncio.to_thread(refresh_fixed_income, db)
+        await asyncio.sleep(REFRESH_SECONDS)
+
+
 async def background_stock_sync_loop() -> None:
     interval = max(1, settings.stock_sync_interval_seconds)
     while True:
@@ -659,20 +668,21 @@ def ensure_runtime_schema() -> None:
 
 @app.on_event("startup")
 async def startup() -> None:
-    global stock_sync_task
+    global stock_sync_task, fixed_income_task
     Base.metadata.create_all(bind=engine)
     ensure_runtime_schema()
     if settings.enable_background_stock_sync:
         stock_sync_task = asyncio.create_task(background_stock_sync_loop())
+        fixed_income_task = asyncio.create_task(background_fixed_income_loop())
 
 
 @app.on_event("shutdown")
 async def shutdown() -> None:
-    if stock_sync_task is None:
-        return
-    stock_sync_task.cancel()
-    with suppress(asyncio.CancelledError):
-        await stock_sync_task
+    for task in (stock_sync_task, fixed_income_task):
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
 
 @app.get("/health")
@@ -1132,6 +1142,11 @@ def get_market_ideas(
     _: User = Depends(get_current_user),
 ) -> dict:
     return market_ideas_payload(db, limit)
+
+
+@app.get("/market/fixed-income")
+def get_fixed_income(db: Session = Depends(get_db), _: User = Depends(get_current_user)) -> dict:
+    return fixed_income_snapshot(db)
 
 
 @app.get("/stocks/{symbol}/analysis")
