@@ -120,9 +120,9 @@ def _ngxpulse_base_url() -> str:
     settings = get_settings()
     base_url = (settings.ngxpulse_base_url or "").strip().rstrip("/")
     if not base_url:
-        return "https://www.ngxpulse.ng"
+        return "https://koboterminal.com"
     if "://ngxpulse.ng" in base_url:
-        return base_url.replace("://ngxpulse.ng", "://www.ngxpulse.ng", 1)
+        return base_url.replace("://ngxpulse.ng", "://koboterminal.com", 1)
     return base_url
 
 

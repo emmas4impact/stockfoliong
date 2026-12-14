@@ -15,7 +15,7 @@ class Settings(BaseSettings):
         validation_alias="CORS_ORIGINS",
     )
     admin_emails: str = Field(default="", validation_alias="ADMIN_EMAILS")
-    ngxpulse_base_url: str = Field(default="https://www.ngxpulse.ng", validation_alias="NGXPULSE_BASE_URL")
+    ngxpulse_base_url: str = Field(default="https://koboterminal.com", validation_alias="NGXPULSE_BASE_URL")
     ngxpulse_api_key: str | None = Field(default=None, validation_alias="NGXPULSE_API_KEY")
 
     ngx_ticker_url: str = Field(
