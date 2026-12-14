@@ -4,6 +4,8 @@ import 'dart:math';
 
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart' show HardwareKeyboard, KeyEvent, KeyDownEvent, KeyRepeatEvent;
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
@@ -13,6 +15,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'app_version.dart';
+import 'chart_request_cache.dart';
 import 'config.dart';
 import 'push_notifications.dart';
 import 'profile_image_picker_stub.dart'
@@ -20,6 +23,8 @@ import 'profile_image_picker_stub.dart'
 import 'stock_logo_assets.dart';
 import 'sector_valuation.dart';
 import 'financials.dart';
+import 'web_idle_timeout.dart';
+import 'mobile_updates.dart';
 import 'biometric_session.dart';
 import 'biometric_widgets.dart';
 
@@ -363,6 +368,9 @@ class _NgxPortfolioAppState extends State<NgxPortfolioApp> with WidgetsBindingOb
   bool authenticated = false;
   bool biometricLocked = false;
   bool unlockOnResume = false;
+  DateTime? backgroundedAt;
+  bool privacyCover = false;
+  Timer? passwordExpiry;
   int backgroundGeneration = 0;
   final navigatorKey = GlobalKey<NavigatorState>();
   late String? emailVerificationToken;
@@ -437,25 +445,40 @@ class _NgxPortfolioAppState extends State<NgxPortfolioApp> with WidgetsBindingOb
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!api.biometricSession.supported) return;
     if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
       backgroundGeneration++;
       unlockOnResume = false;
+      if (authenticated && api.biometricSession.enabled) backgroundedAt ??= widget.now();
     }
-    if (state == AppLifecycleState.resumed && unlockOnResume) {
+    if (state == AppLifecycleState.resumed) {
+      final away = backgroundedAt;
+      backgroundedAt = null;
+      if (_passwordExpired) {
+        _usePassword();
+        return;
+      }
+      setState(() {
+        privacyCover = false;
+        if (away != null && widget.now().difference(away) >= const Duration(minutes: 5)
+            && api.biometricSession.enabled) biometricLocked = true;
+      });
+      if (unlockOnResume && api.hasToken && api.biometricSession.enabled) _signedIn();
       unlockOnResume = false;
-      if (api.hasToken && api.biometricSession.enabled) _signedIn();
-      return;
-    }
-    if (state != AppLifecycleState.resumed && authenticated &&
-        api.biometricSession.enabled && !api.biometricSession.prompting && !biometricLocked) {
-      setState(() => biometricLocked = true);
+    } else if (authenticated && api.biometricSession.enabled && !biometricLocked && !privacyCover) {
+      setState(() => privacyCover = true);
     }
   }
 
   Future<void> _unlockBiometric() async {
     final generation = backgroundGeneration;
-    await api.unlockBiometricSession();
+    try {
+      await api.unlockBiometricSession();
+    } on SessionUnlockException {
+      if (mounted && !api.biometricSession.enabled && !api.hasToken) await _usePassword();
+      rethrow;
+    }
     if (!mounted) return;
     if (generation != backgroundGeneration) {
       throw const SessionUnlockException('Stockfolio was backgrounded. Please unlock again.');
@@ -469,6 +492,8 @@ class _NgxPortfolioAppState extends State<NgxPortfolioApp> with WidgetsBindingOb
   }
 
   Future<void> _usePassword() async {
+    passwordExpiry?.cancel();
+    backgroundedAt = null;
     unlockOnResume = false;
     await api.clearToken();
     navigatorKey.currentState?.popUntil((route) => route.isFirst);
@@ -515,13 +540,18 @@ class _NgxPortfolioAppState extends State<NgxPortfolioApp> with WidgetsBindingOb
 
     return MaterialApp(
       navigatorKey: navigatorKey,
-      builder: (context, child) => Stack(children: [
-        Offstage(offstage: biometricLocked || privacyCover, child: child),
-        if (privacyCover && !biometricLocked) Positioned.fill(child: ColoredBox(color: Theme.of(context).colorScheme.surface)),
-        if (biometricLocked) Positioned.fill(child: BiometricUnlockScreen(
-          onUnlock: _unlockBiometric, onPassword: _usePassword,
-        )),
-      ]),
+      builder: (context, child) => MobileUpdatePrompt(
+        navigatorKey: navigatorKey,
+        enabled: !kIsWeb && !loading && !biometricLocked && !privacyCover,
+        child: Stack(children: [
+          Offstage(offstage: biometricLocked || privacyCover, child: child),
+          if (privacyCover && !biometricLocked)
+            Positioned.fill(child: ColoredBox(color: Theme.of(context).colorScheme.surface)),
+          if (biometricLocked) Positioned.fill(child: BiometricUnlockScreen(
+            onUnlock: _unlockBiometric, onPassword: _usePassword,
+          )),
+        ]),
+      ),
       debugShowCheckedModeBanner: false,
       title: 'Stockfolio',
       themeMode: themeMode,
@@ -715,6 +745,13 @@ class ApiClient {
   final BiometricSession biometricSession;
   String? _token;
   int _sessionRevision = 0;
+  final _detailCache = ChartRequestCache<StockDetailBundle>();
+  final _historyCache = ChartRequestCache<List<PricePoint>>();
+
+  void _clearChartCache() {
+    _detailCache.clear();
+    _historyCache.clear();
+  }
 
   bool get hasToken => _token != null && _token!.isNotEmpty;
 
@@ -736,18 +773,26 @@ class ApiClient {
     final prefs = await SharedPreferences.getInstance();
     _token = biometricSession.supported
         ? await biometricSession.restore() : prefs.getString('access_token');
-    if (kIsWeb &&
-        _token != null &&
-        prefs.getInt(_webSessionDeadlineKey) == null) {
-      await _startWebSession(prefs);
+    if (kIsWeb && _token != null) {
+      final deadline = prefs.getInt(_webSessionDeadlineKey);
+      if (deadline == null || DateTime.now().millisecondsSinceEpoch >= deadline) {
+        await clearToken();
+      }
     }
   }
 
   Future<void> clearToken() async {
     _sessionRevision++;
+    _clearChartCache();
+    final previous = _token;
     _token = null;
     if (biometricSession.supported) await biometricSession.clear();
     final prefs = await SharedPreferences.getInstance();
+    if (kIsWeb) {
+      await prefs.reload();
+      // A tab with an old session must not clear a newer login in another tab.
+      if (prefs.getString('access_token') != previous) return;
+    }
     await prefs.remove('access_token');
     await prefs.remove(_webSessionDeadlineKey);
     await prefs.remove(_webSessionExtendedKey);
@@ -756,6 +801,7 @@ class ApiClient {
 
   Future<void> _saveToken(String token) async {
     _sessionRevision++;
+    _clearChartCache();
     final prefs = await SharedPreferences.getInstance();
     if (biometricSession.supported) {
       await biometricSession.savePasswordSession(token);
@@ -804,9 +850,9 @@ class ApiClient {
   Future<void> _startWebSession(SharedPreferences prefs) async {
     await prefs.setInt(
       _webSessionDeadlineKey,
-      DateTime.now().add(const Duration(hours: 1)).millisecondsSinceEpoch,
+      DateTime.now().add(WebIdleTimeout.window).millisecondsSinceEpoch,
     );
-    await prefs.setBool(_webSessionExtendedKey, false);
+    await prefs.remove(_webSessionExtendedKey);
   }
 
   Map<String, String> get _headers => {
@@ -1068,16 +1114,20 @@ class ApiClient {
     _expect(response, 204);
   }
 
-  Future<List<PricePoint>> history(String symbol, {String range = '1y'}) async {
-    final response = await _client.get(
-      _uri('/stocks/$symbol/history', {'range': range}),
-      headers: _headers,
-    );
-    _expect(response, 200);
-    final data = jsonDecode(response.body) as List<dynamic>;
-    return data
-        .map((item) => PricePoint.fromJson(item as Map<String, dynamic>))
-        .toList();
+  Future<List<PricePoint>> history(String symbol, {String range = '1y'}) {
+    symbol = symbol.trim().toUpperCase();
+    final key = '$_sessionRevision|${marketDataRefreshSignal.value}|$symbol|$range';
+    return _historyCache.get(key, () async {
+      final response = await _client.get(
+        _uri('/stocks/${Uri.encodeComponent(symbol)}/history', {'range': range}),
+        headers: _headers,
+      ).timeout(const Duration(seconds: 15));
+      _expect(response, 200);
+      final data = jsonDecode(response.body) as List<dynamic>;
+      return data
+          .map((item) => PricePoint.fromJson(item as Map<String, dynamic>))
+          .toList();
+    });
   }
 
   Future<List<DividendRecord>> dividends(
@@ -1117,36 +1167,37 @@ class ApiClient {
     String symbol, {
     String range = '1y',
     int newsLimit = 6,
-  }) async {
-    final response = await _client.get(
-      _uri('/stocks/$symbol/detail', {
-        'range': range,
-        'news_limit': '$newsLimit',
-      }),
-      headers: _headers,
-    );
-    _expect(response, 200);
-    return StockDetailBundle.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
-    );
+  }) {
+    return _stockDetail(symbol, range, newsLimit, public: false);
   }
 
   Future<StockDetailBundle> publicStockDetail(
     String symbol, {
     String range = '1y',
     int newsLimit = 6,
-  }) async {
-    final response = await _client.get(
-      _uri('/public/stocks/$symbol/detail', {
-        'range': range,
-        'news_limit': '$newsLimit',
-      }),
-      headers: _headers,
-    );
-    _expect(response, 200);
-    return StockDetailBundle.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
-    );
+  }) {
+    return _stockDetail(symbol, range, newsLimit, public: true);
+  }
+
+  Future<StockDetailBundle> _stockDetail(
+    String symbol, String range, int newsLimit, {required bool public}
+  ) {
+    symbol = symbol.trim().toUpperCase();
+    final key = '$_sessionRevision|${marketDataRefreshSignal.value}|$public|$symbol|$range|$newsLimit';
+    return _detailCache.get(key, () async {
+      final prefix = public ? '/public' : '';
+      final response = await _client.get(
+        _uri('$prefix/stocks/${Uri.encodeComponent(symbol)}/detail', {
+          'range': range,
+          'news_limit': '$newsLimit',
+        }),
+        headers: _headers,
+      ).timeout(const Duration(seconds: 15));
+      _expect(response, 200);
+      return StockDetailBundle.fromJson(
+        jsonDecode(response.body) as Map<String, dynamic>,
+      );
+    });
   }
 
   Future<String> syncStocks({bool includeHistory = false}) async {
@@ -1157,6 +1208,7 @@ class ApiClient {
       headers: _headers,
     );
     _expect(response, 200);
+    _clearChartCache();
     final data = jsonDecode(response.body) as Map<String, dynamic>;
     final status = data['status']?.toString() ?? 'success';
     final message = data['message']?.toString();
@@ -1671,6 +1723,7 @@ class MarketIdeasBundle {
     required this.stocksAnalyzed,
     this.generatedAt,
     this.signals = const [],
+    this.insufficientPeers = const [],
   });
 
   final String disclaimer;
@@ -1678,10 +1731,13 @@ class MarketIdeasBundle {
   final int stocksAnalyzed;
   final DateTime? generatedAt;
   final List<ValuationSignal> signals;
+  final List<PeerShortfall> insufficientPeers;
 
   factory MarketIdeasBundle.fromJson(Map<String, dynamic> json) {
     final ideasJson = json['ideas'] as List<dynamic>? ?? const [];
     return MarketIdeasBundle(
+      insufficientPeers: (json['insufficient_peers'] as List? ?? const [])
+          .whereType<Map<String, dynamic>>().map(PeerShortfall.fromJson).toList(),
       signals: (json['valuation_signals'] as List? ?? const [])
           .whereType<Map<String, dynamic>>().map(ValuationSignal.fromJson).toList(),
       disclaimer: json['disclaimer']?.toString() ?? '',
@@ -1694,6 +1750,14 @@ class MarketIdeasBundle {
           : DateTime.tryParse(json['generated_at'] as String),
     );
   }
+}
+
+class PeerShortfall {
+  PeerShortfall.fromJson(Map<String, dynamic> row)
+      : symbol = row['symbol'] as String, sector = row['sector'] as String,
+        peers = row['peer_count'] as int, requiredPeers = row['required_peers'] as int;
+  final String symbol, sector;
+  final int peers, requiredPeers;
 }
 
 class ValuationSignal {
@@ -3293,7 +3357,7 @@ class DashboardShell extends StatefulWidget {
   State<DashboardShell> createState() => _DashboardShellState();
 }
 
-class _DashboardShellState extends State<DashboardShell> {
+class _DashboardShellState extends State<DashboardShell> with WidgetsBindingObserver {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   int index = 0;
   late Future<AppUser> userFuture = widget.api.me();
@@ -3302,16 +3366,11 @@ class _DashboardShellState extends State<DashboardShell> {
       .instance
       .ensureRegistered(registerToken: widget.api.registerPushToken);
   Timer? alertTimer;
-  Timer? webSessionTimer;
+  WebIdleTimeout? webIdle;
   StreamSubscription<PushAlertMessage>? pushMessageSubscription;
   StreamSubscription<PushAlertMessage>? pushOpenSubscription;
   final Map<String, double> _lastSeenHoldingPrices = {};
   final Map<String, double> _lastAlertPrices = {};
-  DateTime? webSessionDeadline;
-  bool webSessionExtended = false;
-  bool sessionPromptOpen = false;
-  bool webSessionEnding = false;
-  bool webSessionExpiredMessageShown = false;
   bool hideFinancialValues = false;
 
   @override
@@ -3323,11 +3382,10 @@ class _DashboardShellState extends State<DashboardShell> {
       (_) => _checkPortfolioAlerts(),
     );
     if (kIsWeb) {
-      Future<void>.delayed(Duration.zero, _loadWebSessionState);
-      webSessionTimer = Timer.periodic(
-        const Duration(seconds: 1),
-        (_) => _handleWebSessionTick(),
-      );
+      WidgetsBinding.instance.addObserver(this);
+      GestureBinding.instance.pointerRouter.addGlobalRoute(_webPointer);
+      HardwareKeyboard.instance.addHandler(_webKey);
+      unawaited(_loadWebSessionState());
     }
     Future<void>.delayed(Duration.zero, _loadFinancialPrivacyState);
     pushMessageSubscription = PushNotifications.instance.messages.listen(
@@ -3342,34 +3400,65 @@ class _DashboardShellState extends State<DashboardShell> {
   @override
   void dispose() {
     alertTimer?.cancel();
-    webSessionTimer?.cancel();
+    if (kIsWeb) {
+      WidgetsBinding.instance.removeObserver(this);
+      GestureBinding.instance.pointerRouter.removeGlobalRoute(_webPointer);
+      HardwareKeyboard.instance.removeHandler(_webKey);
+      webIdle?.dispose();
+    }
     pushMessageSubscription?.cancel();
     pushOpenSubscription?.cancel();
     super.dispose();
   }
 
   Future<void> _loadWebSessionState() async {
-    if (!kIsWeb) return;
     final prefs = await SharedPreferences.getInstance();
-    final deadlineMs = prefs.getInt(_webSessionDeadlineKey);
-    final deadline = deadlineMs == null
-        ? DateTime.now().add(const Duration(hours: 1))
-        : DateTime.fromMillisecondsSinceEpoch(deadlineMs);
-    final extended = prefs.getBool(_webSessionExtendedKey) ?? false;
-    if (deadlineMs == null) {
-      await prefs.setInt(
-        _webSessionDeadlineKey,
-        deadline.millisecondsSinceEpoch,
-      );
-      await prefs.setBool(_webSessionExtendedKey, extended);
-    }
     if (!mounted) return;
-    setState(() {
-      webSessionDeadline = deadline;
-      webSessionExtended = extended;
-      webSessionExpiredMessageShown = false;
-    });
-    _handleWebSessionTick();
+    final token = widget.api._token;
+    DateTime? storedDeadline() {
+      final value = prefs.getInt(_webSessionDeadlineKey);
+      return value == null ? null : DateTime.fromMillisecondsSinceEpoch(value);
+    }
+    webIdle = WebIdleTimeout(
+      deadline: storedDeadline() ?? DateTime.fromMillisecondsSinceEpoch(0),
+      readSharedDeadline: () async {
+        await prefs.reload();
+        return prefs.getString('access_token') == token ? storedDeadline() : null;
+      },
+      persist: (value) async {
+        await prefs.reload();
+        if (!mounted || widget.api._token != token || prefs.getString('access_token') != token) return;
+        if (value.millisecondsSinceEpoch > (prefs.getInt(_webSessionDeadlineKey) ?? 0)) {
+          await prefs.setInt(_webSessionDeadlineKey, value.millisecondsSinceEpoch);
+        }
+      },
+      onExpired: () {
+        if (!mounted) return;
+        showMessage(context, 'Signed out after inactivity.');
+        unawaited(widget.onSignOut());
+      },
+    );
+  }
+
+  void _webPointer(PointerEvent event) {
+    if (!event.synthesized && (event is PointerDownEvent || event is PointerMoveEvent ||
+        event is PointerHoverEvent || event is PointerSignalEvent || event is PointerPanZoomUpdateEvent)) {
+      webIdle?.activity();
+    }
+  }
+
+  bool _webKey(KeyEvent event) {
+    if (event is KeyDownEvent || event is KeyRepeatEvent) webIdle?.activity();
+    return false;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      webIdle?.check();
+    } else {
+      webIdle?.flush();
+    }
   }
 
   Future<void> _loadFinancialPrivacyState() async {
@@ -3391,130 +3480,6 @@ class _DashboardShellState extends State<DashboardShell> {
     });
   }
 
-  Future<void> _handleWebSessionTick() async {
-    if (!mounted ||
-        !kIsWeb ||
-        webSessionDeadline == null ||
-        sessionPromptOpen ||
-        webSessionEnding) {
-      return;
-    }
-    final remaining = webSessionDeadline!.difference(DateTime.now());
-    if (remaining.isNegative || remaining.inSeconds == 0) {
-      if (!webSessionExtended) {
-        sessionPromptOpen = true;
-        final extend = await _promptWebSessionExtension();
-        sessionPromptOpen = false;
-        if (extend == true) {
-          final prefs = await SharedPreferences.getInstance();
-          final nextDeadline = DateTime.now().add(const Duration(minutes: 30));
-          await prefs.setInt(
-            _webSessionDeadlineKey,
-            nextDeadline.millisecondsSinceEpoch,
-          );
-          await prefs.setBool(_webSessionExtendedKey, true);
-          if (!mounted) return;
-          setState(() {
-            webSessionDeadline = nextDeadline;
-            webSessionExtended = true;
-            webSessionExpiredMessageShown = false;
-          });
-          showMessage(context, 'Session extended for 30 minutes.');
-          return;
-        }
-      }
-      await _endExpiredWebSession();
-      return;
-    }
-    if (mounted) {
-      setState(() {});
-    }
-  }
-
-  Future<bool?> _promptWebSessionExtension() async {
-    var secondsLeft = 10;
-    var dialogOpen = true;
-    BuildContext? dialogContext;
-    late void Function(VoidCallback fn) setDialogState;
-    final timer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      if (!dialogOpen) {
-        timer.cancel();
-        return;
-      }
-      secondsLeft -= 1;
-      if (secondsLeft <= 0) {
-        timer.cancel();
-        if (dialogContext != null && Navigator.of(dialogContext!).canPop()) {
-          Navigator.of(dialogContext!).pop(false);
-        }
-        return;
-      }
-      if (dialogContext != null) {
-        setDialogState(() {});
-      }
-    });
-    final result = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) {
-        dialogContext = context;
-        return StatefulBuilder(
-          builder: (context, setState) {
-            setDialogState = setState;
-            return AlertDialog(
-              title: const Text('Session expired'),
-              content: Text(
-                'Your web session has reached 1 hour. Extend it once for another 30 minutes?\n\nAuto sign out in ${secondsLeft}s.',
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.of(context).pop(false),
-                  child: const Text('Log out'),
-                ),
-                FilledButton(
-                  onPressed: () => Navigator.of(context).pop(true),
-                  child: const Text('Extend 30 mins'),
-                ),
-              ],
-            );
-          },
-        );
-      },
-    );
-    dialogOpen = false;
-    timer.cancel();
-    return result;
-  }
-
-  Future<void> _endExpiredWebSession() async {
-    if (!mounted || webSessionEnding) return;
-    webSessionEnding = true;
-    if (mounted) {
-      setState(() {
-        sessionPromptOpen = false;
-        webSessionDeadline = null;
-      });
-    }
-    if (!webSessionExpiredMessageShown) {
-      webSessionExpiredMessageShown = true;
-      ScaffoldMessenger.of(context).hideCurrentSnackBar();
-      showMessage(context, 'Session expired. Sign in to continue.');
-    }
-    await widget.onSignOut();
-  }
-
-  String? get sessionCountdownLabel {
-    if (!kIsWeb || webSessionDeadline == null) return null;
-    final remaining = webSessionDeadline!.difference(DateTime.now());
-    if (remaining.isNegative) return 'Session ending';
-    final hours = remaining.inHours;
-    final minutes = remaining.inMinutes.remainder(60);
-    final seconds = remaining.inSeconds.remainder(60);
-    if (hours > 0) {
-      return 'Session ${hours.toString().padLeft(2, '0')}:${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
-    }
-    return 'Session ${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
-  }
 
   Future<void> _seedAlertBaseline() async {
     try {
@@ -3833,24 +3798,6 @@ class _DashboardShellState extends State<DashboardShell> {
               overflow: TextOverflow.ellipsis,
             ),
             actions: [
-              if (sessionCountdownLabel != null)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 10),
-                  child: Chip(
-                    label: Text(sessionCountdownLabel!),
-                    avatar: Icon(
-                      Icons.timer_outlined,
-                      size: 18,
-                      color: headerForeground,
-                    ),
-                    backgroundColor: headerForeground.withValues(alpha: 0.08),
-                    side: BorderSide(
-                      color: headerForeground.withValues(alpha: 0.16),
-                    ),
-                    labelStyle: TextStyle(color: headerForeground),
-                  ),
-                ),
-              const SizedBox(width: 8),
               InkWell(
                 onTap: () => setState(() => index = 4),
                 borderRadius: BorderRadius.circular(999),
@@ -5309,7 +5256,10 @@ class _PortfolioScreenState extends State<PortfolioScreen> {
                       onSelect: wide ? selectHolding : openMobileDetail,
                       onEdit: addHolding, onDelete: remove, onAdd: () => addHolding(),
                     );
-                    final allocation = PortfolioAllocation(holdings: holdings);
+                    final allocation = PortfolioAllocation(
+                      holdings: holdings,
+                      onSelect: wide ? selectHolding : openMobileDetail,
+                    );
                     if (!wide) return Column(children: [list, const SizedBox(height: 20), allocation]);
                     return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
                       Expanded(flex: 7, child: list),
@@ -5566,6 +5516,10 @@ class PortfolioHoldingDetail extends StatelessWidget {
                   spacing: 10,
                   runSpacing: 10,
                   children: [
+                    StockDetailValue(
+                      label: 'Units purchased',
+                      value: _shares.format(holding!.quantity),
+                    ),
                     StockDetailValue(
                       label: 'Amount invested',
                       value: moneyFormat.format(holding!.totalCost),
@@ -7411,7 +7365,7 @@ class MarketIdeasPanel extends StatelessWidget {
   final String? emptyMessage;
   @override
   Widget build(BuildContext context) => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-    _ValuationSignals(signals: bundle.signals, onSelect: onSelect),
+    _ValuationSignals(signals: bundle.signals, insufficient: bundle.insufficientPeers, onSelect: onSelect),
     const SizedBox(height: 16),
     Text('Market ideas', style: Theme.of(context).textTheme.titleLarge),
     Text('${bundle.stocksAnalyzed} stocks analysed', style: Theme.of(context).textTheme.bodySmall),
@@ -7433,8 +7387,31 @@ class MarketIdeasPanel extends StatelessWidget {
         ],
       ),
     ])),
-    const SizedBox(height: 8),
-    Text(bundle.disclaimer, style: Theme.of(context).textTheme.bodySmall),
+    const SizedBox(height: 16),
+    Container(
+      key: const ValueKey('market-ideas-disclaimer'),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.surfaceContainerHighest,
+        border: Border(left: BorderSide(
+          color: Theme.of(context).colorScheme.primary,
+          width: 4,
+        )),
+      ),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Icon(Icons.info_outline_rounded,
+          color: Theme.of(context).colorScheme.primary, size: 24),
+        const SizedBox(width: 12),
+        Expanded(child: Text(
+          bundle.disclaimer.trim().isEmpty ? _marketIdeasFallbackDisclaimer : bundle.disclaimer,
+          style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+            color: Theme.of(context).colorScheme.onSurface,
+            fontWeight: FontWeight.w700,
+            height: 1.5,
+          ),
+        )),
+      ]),
+    ),
   ]);
 }
 

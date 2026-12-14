@@ -17,19 +17,20 @@ from sqlalchemy.orm import Session, selectinload
 from .auth import create_access_token, get_current_superuser, get_current_user, hash_password, verify_password
 from .database import Base, SessionLocal, engine, get_db
 from .analysis import latest_observations, score_observation
+from .data_quality import data_quality_report
 from .models import FinancialStatement, StockAnalysis, StockLogo
-from .financials import FinancialsOut, StatementInput, get_financials
+from .financials import FinancialsOut, StatementInput, get_financials, home_valuations
 from .legal import render_account_deletion_html, render_privacy_policy_html
 from .models import AccountDeletionRequest, PortfolioHolding, PushDeviceToken, Stock, StockPrice, User
 from .notifications import portfolio_report_pdf, send_email
 from .ngx_client import (
     NgxFetchError,
-    active_offers,
     discover_stock_ngx_id,
     fetch_all_stocks_from_ngx_cached,
     fetch_stock_logo,
 )
 from .push import PushDeliveryError, dispatch_market_price_alerts, remove_push_token, send_push_message, upsert_push_token
+from .quote_math import standard_daily_price_change
 from .schemas import (
     AccountDeleteRequest,
     AccountDeletionRequestCreate,
@@ -67,6 +68,7 @@ from .schemas import (
     UserOut,
 )
 from .services import (
+    StockSyncError,
     delete_holding,
     get_cached_company_news,
     get_cached_disclosures,
@@ -74,17 +76,19 @@ from .services import (
     get_cached_market_news,
     get_cached_market_snapshot,
     get_cached_market_status,
+    get_cached_offers,
     price_holdings,
     record_sync_log,
     reference_cache_refresh_due,
     refresh_reference_caches,
     refresh_market_status,
+    refresh_market_overview,
+    refresh_offers_cache,
     stock_history_query,
     sync_logs_query,
     sync_status,
     sync_stocks,
     upsert_holding,
-    upsert_stock_history,
 )
 from .settings import get_settings
 
@@ -168,13 +172,10 @@ def stock_history_needs_backfill(
 
 
 def intraday_leader_payload(stock: Stock) -> dict | None:
-    current_price = float(stock.last_price) if stock.last_price is not None else None
-    opening_price = float(stock.open_price) if stock.open_price is not None else None
-    if current_price is None or opening_price is None or opening_price <= 0:
+    daily_change = standard_daily_price_change(stock.last_price, stock.previous_close)
+    if daily_change is None:
         return None
-
-    change = current_price - opening_price
-    percent_change = (change / opening_price) * 100
+    change, percent_change = daily_change
     try:
         payload = StockOut.model_validate(stock).model_dump()
     except ValidationError as exc:
@@ -186,13 +187,10 @@ def intraday_leader_payload(stock: Stock) -> dict | None:
 
 
 def intraday_leader_payload_from_dict(stock: dict) -> dict | None:
-    current_price = float(stock["last_price"]) if stock.get("last_price") is not None else None
-    opening_price = float(stock["open_price"]) if stock.get("open_price") is not None else None
-    if current_price is None or opening_price is None or opening_price <= 0:
+    daily_change = standard_daily_price_change(stock.get("last_price"), stock.get("previous_close"))
+    if daily_change is None:
         return None
-
-    change = current_price - opening_price
-    percent_change = (change / opening_price) * 100
+    change, percent_change = daily_change
     try:
         payload = StockOut.model_validate(stock).model_dump()
     except ValidationError as exc:
@@ -209,14 +207,15 @@ def market_leaders_payload(db: Session, limit: int) -> dict:
     try:
         stocks = db.scalars(
             select(Stock)
-            .where(Stock.last_price.is_not(None), Stock.open_price.is_not(None))
+            .where(Stock.last_price.is_not(None))
             .order_by(Stock.symbol)
         ).all()
     except SQLAlchemyError as exc:
         logger.warning("market_leaders: stock query failed (%s); using live fallback only.", exc)
+        db.rollback()
         stocks = []
     ranked = [payload for stock in stocks if (payload := intraday_leader_payload(stock)) is not None]
-    if len(ranked) < max(2, limit):
+    if not stocks:
         try:
             live_ranked = [
                 payload
@@ -232,10 +231,12 @@ def market_leaders_payload(db: Session, limit: int) -> dict:
         key=lambda item: (float(item.get("percent_change") or 0), str(item.get("symbol") or "")),
         reverse=True,
     )
+    # Match the UI's two-decimal precision without rounding the ranking itself.
+    # Do not fill either list with unchanged or visually zero-change quotes.
     return {
-        "top_movers": ranked[:limit],
+        "top_movers": [item for item in ranked if round(item["percent_change"], 2) > 0][:limit],
         "top_losers": sorted(
-            ranked,
+            [item for item in ranked if round(item["percent_change"], 2) < 0],
             key=lambda item: (float(item.get("percent_change") or 0), str(item.get("symbol") or "")),
         )[:limit],
     }
@@ -275,7 +276,7 @@ def market_ideas_payload(db: Session, limit: int) -> dict:
         stocks = list(
             db.scalars(
                 select(Stock)
-                .where(Stock.last_price.is_not(None), Stock.open_price.is_not(None))
+                .where(Stock.last_price.is_not(None))
                 .order_by(Stock.symbol)
             ).all()
         )
@@ -326,7 +327,7 @@ def market_ideas_payload(db: Session, limit: int) -> dict:
             turnover_values.append(tr)
     sorted_turnovers = sorted(turnover_values)
 
-    valuations, signals = home_valuations(db, stocks, limit)
+    valuations, signals, insufficient = home_valuations(db, stocks, limit)
     candidates: list[dict] = []
     for stock in stocks:
         current_price = float(stock.last_price) if stock.last_price is not None else None
@@ -471,6 +472,7 @@ def market_ideas_payload(db: Session, limit: int) -> dict:
         "stocks_analyzed": len(stocks),
         "ideas": enriched[:limit],
         "valuation_signals": signals,
+        "insufficient_peers": insufficient,
     }
 
 
@@ -568,7 +570,9 @@ async def background_stock_sync_loop() -> None:
         db = SessionLocal()
         try:
             await asyncio.to_thread(sync_stocks, db, False)
+            await asyncio.to_thread(refresh_market_overview, db)
             await asyncio.to_thread(refresh_market_status, db)
+            await asyncio.to_thread(refresh_offers_cache, db)
             if await asyncio.to_thread(reference_cache_refresh_due, db):
                 await asyncio.to_thread(refresh_reference_caches, db)
             if settings.push_enabled:
@@ -1214,11 +1218,8 @@ def get_stock_dividends(
 
 
 @app.get("/public/market/offers", response_model=list[MarketOfferOut])
-def get_market_offers() -> list[dict]:
-    try:
-        return active_offers()
-    except NgxFetchError as exc:
-        raise HTTPException(status_code=503, detail="Offer information unavailable.") from exc
+def get_market_offers(db: Session = Depends(get_db)) -> list[dict]:
+    return get_cached_offers(db)
 
 
 @app.get("/stocks/{symbol}/disclosures", response_model=list[DisclosureOut])
@@ -1248,27 +1249,9 @@ def get_stock_history(
     if stock is None:
         raise HTTPException(status_code=404, detail="Stock not found")
 
-    ngx_id = stock.ngx_id if settings.ngxpulse_enabled else ensure_stock_ngx_id(db, stock)
-    normalized_range = normalize_history_range(range)
     since, limit_trading_days = resolve_history_window(range_value=range, months=months)
-    rows = stock_history_query(db, symbol, since, limit_trading_days)
-    fetch_since = None if normalized_range == "all" else since
-    if stock.supports_history and stock_history_needs_backfill(
-        rows,
-        normalized_range=normalized_range,
-        since=since,
-        limit_trading_days=limit_trading_days,
-    ):
-        upsert_stock_history(
-            db,
-            stock.symbol,
-            ngx_id,
-            since=fetch_since,
-            allow_legacy_fallback=not settings.ngxpulse_enabled,
-        )
-        db.commit()
-        rows = stock_history_query(db, symbol, since, limit_trading_days)
-    return rows
+    # Provider downloads belong to the background refresh, never chart reads.
+    return stock_history_query(db, stock.symbol, since, limit_trading_days)
 
 
 def build_stock_detail(
@@ -1282,44 +1265,22 @@ def build_stock_detail(
     if stock is None:
         raise HTTPException(status_code=404, detail="Stock not found")
 
-    ngx_id = ensure_stock_ngx_id(db, stock)
-    normalized_range = normalize_history_range(range)
+    ngx_id = stock.ngx_id
     since, limit_trading_days = resolve_history_window(range_value=range, months=months)
     rows = stock_history_query(db, symbol, since, limit_trading_days)
-    fetch_since = None if normalized_range == "all" else since
-    if stock.supports_history and stock_history_needs_backfill(
-        rows,
-        normalized_range=normalized_range,
-        since=since,
-        limit_trading_days=limit_trading_days,
-    ):
-        upsert_stock_history(
-            db,
-            stock.symbol,
-            ngx_id,
-            since=fetch_since,
-            allow_legacy_fallback=not settings.ngxpulse_enabled,
-        )
-        db.commit()
-        db.refresh(stock)
-        rows = stock_history_query(db, symbol, since, limit_trading_days)
+    market_snapshot = get_cached_market_snapshot(db, refresh_if_missing=False)
 
-    market_snapshot = get_cached_market_snapshot(db)
-
-    news = get_cached_company_news(db, stock.symbol, ngx_id, news_limit) if ngx_id else []
+    news = get_cached_company_news(db, stock.symbol, ngx_id, news_limit, refresh_if_missing=False) if ngx_id else []
 
     dividends: list[dict] = []
     disclosures: list[dict] = []
     if settings.ngxpulse_enabled:
-        dividends = get_cached_dividend_history(db, stock.symbol, 10)
+        dividends = get_cached_dividend_history(db, stock.symbol, 10, refresh_if_missing=False)
         disclosures = get_cached_disclosures(db, stock.symbol, 1000)
 
-    try:
-        offers = [row for row in active_offers() if row["symbol"] == stock.symbol or (
-            not row["symbol"] and row["name"].casefold() == (stock.name or "").strip().casefold()
-        )]
-    except NgxFetchError:
-        offers = []
+    offers = [row for row in get_cached_offers(db) if row["symbol"] == stock.symbol or (
+        not row["symbol"] and row["name"].casefold() == (stock.name or "").strip().casefold()
+    )]
 
     return {
         "stock": stock,
@@ -1383,7 +1344,10 @@ def run_stock_sync(
     db: Session = Depends(get_db),
     _: User = Depends(get_current_superuser),
 ) -> SyncResult:
-    source, stock_count, history_count, sync_state, message = sync_stocks(db, include_history=include_history)
+    try:
+        source, stock_count, history_count, sync_state, message = sync_stocks(db, include_history=include_history)
+    except StockSyncError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
     return SyncResult(
         source=source,
         stocks_upserted=stock_count,

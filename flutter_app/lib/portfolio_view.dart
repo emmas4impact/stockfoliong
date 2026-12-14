@@ -448,8 +448,13 @@ class _HoldingReturn extends StatelessWidget {
 }
 
 class PortfolioAllocation extends StatelessWidget {
-  const PortfolioAllocation({super.key, required this.holdings});
+  const PortfolioAllocation({
+    super.key,
+    required this.holdings,
+    required this.onSelect,
+  });
   final List<Holding> holdings;
+  final ValueChanged<Holding> onSelect;
   static const colors = [
     Color(0xff18836c),
     Color(0xff557cb9),
@@ -458,12 +463,51 @@ class PortfolioAllocation extends StatelessWidget {
     Color(0xff838f96),
   ];
 
+  Future<void> _selectOther(
+    BuildContext context,
+    List<Holding> others,
+    double total,
+  ) async {
+    final selected = await showDialog<Holding>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Other holdings'),
+        content: SizedBox(
+          width: 440,
+          height: min(400.0, others.length * 72.0),
+          child: ListView.builder(
+            itemCount: others.length,
+            itemBuilder: (context, index) {
+              final holding = others[index];
+              return ListTile(
+                title: Text(holding.symbol),
+                subtitle: Text(holding.name ?? holding.symbol),
+                trailing: Text(
+                  '${(100 * holding.totalCost / total).toStringAsFixed(1)}%',
+                ),
+                onTap: () => Navigator.pop(context, holding),
+              );
+            },
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+    if (context.mounted && selected != null) onSelect(selected);
+  }
+
   @override
   Widget build(BuildContext context) {
     final sorted = holdings.where((h) => h.totalCost > 0).toList()
       ..sort((a, b) => b.totalCost.compareTo(a.totalCost));
     final slices = [
-      for (final h in sorted.take(sorted.length > 5 ? 4 : 5)) (h.symbol, h.totalCost),
+      for (final h in sorted.take(sorted.length > 5 ? 4 : 5))
+        (h.symbol, h.totalCost),
       if (sorted.length > 5)
         (
           'Other holdings',
@@ -471,6 +515,15 @@ class PortfolioAllocation extends StatelessWidget {
         ),
     ];
     final total = slices.fold<double>(0, (v, s) => v + s.$2);
+    void selectSlice(int index) {
+      if (index < 0 || index >= slices.length) return;
+      if (sorted.length > 5 && index == 4) {
+        _selectOther(context, sorted.skip(4).toList(), total);
+      } else {
+        onSelect(sorted[index]);
+      }
+    }
+
     final theme = Theme.of(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -485,72 +538,107 @@ class PortfolioAllocation extends StatelessWidget {
         if (slices.isEmpty)
           const Text('No invested capital yet.')
         else
-          Container(
+          Material(
             color: theme.colorScheme.surface,
-            padding: const EdgeInsets.all(18),
-            child: Column(
-              children: [
-                SizedBox.square(
-                  dimension: 168,
-                  child: Stack(
-                    alignment: Alignment.center,
-                    children: [
-                      ExcludeSemantics(
-                        child: PieChart(
-                          PieChartData(
-                            startDegreeOffset: -90,
-                            centerSpaceRadius: 58,
-                            sectionsSpace: slices.length > 1 ? 2 : 0,
-                            pieTouchData: PieTouchData(enabled: false),
-                            sections: [
-                              for (final (i, s) in slices.indexed)
-                                PieChartSectionData(
-                                  value: s.$2,
-                                  radius: 24,
-                                  color: colors[i],
-                                  showTitle: false,
-                                ),
-                            ],
-                          ),
-                        ),
-                      ),
-                      Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            '${holdings.length}',
-                            style: theme.textTheme.headlineMedium?.copyWith(
-                              fontWeight: FontWeight.bold,
+            child: Padding(
+              padding: const EdgeInsets.all(18),
+              child: Column(
+                children: [
+                  SizedBox.square(
+                    dimension: 168,
+                    child: Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        ExcludeSemantics(
+                          child: PieChart(
+                            PieChartData(
+                              startDegreeOffset: -90,
+                              centerSpaceRadius: 58,
+                              sectionsSpace: slices.length > 1 ? 2 : 0,
+                              pieTouchData: PieTouchData(
+                                mouseCursorResolver: (event, response) =>
+                                    (response?.touchedSection?.touchedSectionIndex ?? -1) >= 0
+                                    ? SystemMouseCursors.click
+                                    : SystemMouseCursors.basic,
+                                touchCallback: (event, response) {
+                                  if (event is FlTapUpEvent) {
+                                    selectSlice(
+                                      response
+                                              ?.touchedSection
+                                              ?.touchedSectionIndex ??
+                                          -1,
+                                    );
+                                  }
+                                },
+                              ),
+                              sections: [
+                                for (final (i, s) in slices.indexed)
+                                  PieChartSectionData(
+                                    value: s.$2,
+                                    radius: 24,
+                                    color: colors[i],
+                                    showTitle: false,
+                                  ),
+                              ],
                             ),
                           ),
-                          Text(
-                            holdings.length == 1 ? 'holding' : 'holdings',
-                            style: theme.textTheme.bodySmall,
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 14),
-                for (final (i, s) in slices.indexed)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 5),
-                    child: Row(
-                      children: [
-                        Container(width: 10, height: 10, color: colors[i]),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Text(s.$1, style: theme.textTheme.labelLarge),
                         ),
-                        Text(
-                          '${(100 * s.$2 / total).toStringAsFixed(1)}%',
-                          style: theme.textTheme.labelLarge,
+                        IgnorePointer(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                '${holdings.length}',
+                                style: theme.textTheme.headlineMedium?.copyWith(
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              Text(
+                                holdings.length == 1 ? 'holding' : 'holdings',
+                                style: theme.textTheme.bodySmall,
+                              ),
+                            ],
+                          ),
                         ),
                       ],
                     ),
                   ),
-              ],
+                  const SizedBox(height: 14),
+                  for (final (i, s) in slices.indexed)
+                    InkWell(
+                      key: ValueKey('allocation-${s.$1}'),
+                      onTap: () => selectSlice(i),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 48),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 10,
+                                height: 10,
+                                color: colors[i],
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  s.$1,
+                                  style: theme.textTheme.labelLarge,
+                                ),
+                              ),
+                              Text(
+                                '${(100 * s.$2 / total).toStringAsFixed(1)}%',
+                                style: theme.textTheme.labelLarge,
+                              ),
+                              const SizedBox(width: 8),
+                              const Icon(Icons.chevron_right, size: 18),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
           ),
       ],

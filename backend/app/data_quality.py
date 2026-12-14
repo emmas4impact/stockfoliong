@@ -7,7 +7,8 @@ from pydantic import ValidationError
 from sqlalchemy import func, select
 
 from .analysis import MAX_AGE, latest_observations, score_observation, utc
-from .financials import StatementInput, has_valuation, statement_history, valuation_snapshot
+from .financials import StatementInput, has_valuation, sector_signals, statement_history, valuation_snapshot
+from .instrument_reference import COMPANY_SHARES, REFERENCE_DATE, REFERENCE_URL, instrument_class
 from .models import FinancialStatement, FundamentalObservation, Stock, StockAnalysis, StockPrice
 
 
@@ -45,6 +46,9 @@ def data_quality_report(db, now=None):
     ).group_by(StockAnalysis.stock_symbol))}
 
     rows = []
+    excluded_scored = []
+    pe_changes = []
+    home_snapshots = {}
     issue_counts = Counter()
     sectors = defaultdict(lambda: {"listed": 0, "pe_scored": 0, "current_pe_pb": 0,
                                    "with_reviewed_statements": 0})
@@ -59,6 +63,18 @@ def data_quality_report(db, now=None):
         if result and result["freshness"] != "current":
             issues.add("pe_freshness_" + result["freshness"])
         scored = result is not None and result["scores"]["valuation"] is not None
+        kind = instrument_class(stock.symbol)
+        previous = score_observation(observation, universe, now, legacy_mixed=True) if observation else None
+        if previous and previous["scores"]["valuation"] is not None:
+            if kind != "company_share":
+                excluded_scored.append({"symbol": stock.symbol, "instrument_class": kind})
+            elif previous["peer_count"] != result["peer_count"]:
+                pe_changes.append({
+                    "symbol": stock.symbol, "sector": observation.inputs.get("sector"),
+                    "before": previous["scores"]["valuation"], "after": result["scores"]["valuation"],
+                    "peers_before": previous["peer_count"], "peers_after": result["peer_count"],
+                    "median_before": previous["sector_pe_median"], "median_after": result["sector_pe_median"],
+                })
         if not scored:
             issues.add("pe_score_unavailable")
 
@@ -67,6 +83,8 @@ def data_quality_report(db, now=None):
         if valuation_row is not None:
             try:
                 snapshot = valuation_snapshot(valuation_row, now)
+                if utc(valuation_row.observed_at) >= now - MAX_AGE:
+                    home_snapshots[stock.symbol] = snapshot
             except (TypeError, ValueError, OverflowError):
                 issues.add("invalid_valuation_metadata")
         if snapshot is None:
@@ -128,7 +146,7 @@ def data_quality_report(db, now=None):
         counts["with_reviewed_statements"] += int(bool(valid_statements))
         issue_counts.update(issues)
         rows.append({
-            "symbol": stock.symbol, "sector": sector,
+            "symbol": stock.symbol, "sector": sector, "instrument_class": kind,
             "pe_scored": scored, "pe_score_reasons": result["reasons"] if result and not scored else [],
             "pe_freshness": result["freshness"] if result else None,
             "observed_at": utc(observation.observed_at).isoformat() if observation else None,
@@ -146,10 +164,48 @@ def data_quality_report(db, now=None):
             "issues": sorted(issues),
         })
     total = len(rows)
-    def coverage(count):
-        return {"count": count, "percent": round(100 * count / total, 1) if total else None}
+    def coverage(count, denominator=total):
+        return {"count": count, "percent": round(100 * count / denominator, 1) if denominator else None}
+    equities = [r for r in rows if r["instrument_class"] == "company_share"]
+    unverified = [r["symbol"] for r in rows if r["instrument_class"] == "unverified"]
+    # Mirror the home screen's quote eligibility, but compare before its per-label display limit.
+    quoted = [s for s in stocks if s.last_price is not None]
+    companies = [s for s in quoted if instrument_class(s.symbol) == "company_share"]
+    old_signals, _ = sector_signals(quoted, home_snapshots, legacy_mixed=True)
+    live_signals, _ = sector_signals(quoted, home_snapshots)
+    baseline = {r["symbol"]: r for r in old_signals}
+    preview = {r["symbol"]: r for r in live_signals}
+    signal_changes = []
+    for stock in companies:
+        before = baseline.get(stock.symbol)
+        after = preview.get(stock.symbol)
+        if before and (not after or before["signal"] != after["signal"]):
+            signal_changes.append({"symbol": stock.symbol, "sector": before["sector"],
+                                   "before": before["signal"], "after": after["signal"] if after else None})
     return {
         "generated_at": now.isoformat(), "listed": total,
+        "instrument_audit": {
+            "reference_date": REFERENCE_DATE, "reference_url": REFERENCE_URL,
+            "stored_company_shares": len(equities),
+            "stored_funds_or_trusts": sum(r["instrument_class"] == "fund_or_trust" for r in rows),
+            "unverified_symbols": unverified,
+            "reference_company_shares_not_in_db": sorted(
+                COMPANY_SHARES - {r["symbol"].strip().upper() for r in equities}
+            ),
+            "stored_company_share_coverage": {
+                "pe_scored": coverage(sum(r["pe_scored"] for r in equities), len(equities)),
+                "current_positive_pe_pb": coverage(sum(r["current_positive_pe_pb"] for r in equities), len(equities)),
+            },
+        },
+        "company_peer_preview": {
+            "scope": "Before: legacy mixed instruments. After: live verified company shares. Signals before display limits. Null after means insufficient peers, not Hold.",
+            "excluded_scored_instruments": excluded_scored,
+            "company_pe_peer_changes": pe_changes,
+            "company_signal_changes": signal_changes,
+            "company_signals_before": sum(s.symbol in baseline for s in companies),
+            "company_signals_after": len(preview),
+            "excluded_signal_symbols": sorted(s for s in baseline if instrument_class(s) != "company_share"),
+        },
         "coverage": {
             "pe_scored": coverage(sum(row["pe_scored"] for row in rows)),
             "current_positive_pe_pb": coverage(sum(row["current_positive_pe_pb"] for row in rows)),
@@ -160,7 +216,8 @@ def data_quality_report(db, now=None):
         "issues_may_overlap": dict(sorted(issue_counts.items())),
         "by_sector": dict(sorted(sectors.items())), "stocks": rows,
         "limitations": [
-            "Coverage uses every stock record in this database, not a verified equities-only universe.",
+            "Top-level coverage uses every stored stock record. Instrument audit coverage uses only stored company shares matched to the dated reference.",
+            "Funds and unmatched symbols are not eligible for company-share scores or peer pools. Unmatched does not mean delisted.",
             "Provider update and receipt dates do not establish earnings publication dates.",
             "Statement validation checks structure and comparability, not independent accounting accuracy.",
             "Available Y/Y pairs may be historical; their latest reporting date is shown separately.",

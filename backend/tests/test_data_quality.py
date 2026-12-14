@@ -50,23 +50,40 @@ class DataQualityTests(unittest.TestCase):
         self.assertEqual(report["listed"], 0)
         self.assertEqual(report["stocks"], [])
         self.assertEqual(report["coverage"]["pe_scored"], {"count": 0, "percent": None})
+        self.assertIsNone(report["instrument_audit"]["stored_company_share_coverage"]["pe_scored"]["percent"])
+
+    def test_dated_reference_separates_share_coverage_from_all_record_coverage(self):
+        for symbol in ["ACCESSCORP", "TIP", "UHREIT", "NIDF", "FG123UNKNOWN"]:
+            self.db.add(Stock(symbol=symbol))
+            if symbol != "TIP":
+                self.observation(symbol)
+        self.db.commit()
+        report = data_quality_report(self.db, self.now)
+        audit = report["instrument_audit"]
+        self.assertEqual(report["coverage"]["pe_scored"], {"count": 0, "percent": 0.0})
+        self.assertEqual(audit["stored_company_shares"], 2)
+        self.assertEqual(audit["stored_funds_or_trusts"], 2)
+        self.assertEqual(audit["unverified_symbols"], ["FG123UNKNOWN"])
+        self.assertEqual(audit["stored_company_share_coverage"]["pe_scored"], {"count": 0, "percent": 0.0})
+        self.assertNotIn("TIP", audit["reference_company_shares_not_in_db"])
+        self.assertIn("UBA", audit["reference_company_shares_not_in_db"])
 
     def test_full_universe_coverage_and_no_writes(self):
-        for symbol in ["A", "B", "C", "D", "EMPTY"]:
+        for symbol in ["ACCESSCORP", "GTCO", "FCMB", "UBA", "EMPTY"]:
             self.db.add(Stock(symbol=symbol, sector="Banks"))
-        for symbol in ["A", "B", "C", "D"]:
+        for symbol in ["ACCESSCORP", "GTCO", "FCMB", "UBA"]:
             row = self.observation(symbol)
-            if symbol == "A":
+            if symbol == "ACCESSCORP":
                 # The highest P/E earns a valid zero score, not a missing score.
                 row.inputs = {"sector": "banks", "pe_ratio": 20,
                               "fundamentals": {"pe_ratio": 20, "pb_ratio": 1, "updated_at": self.now.isoformat()}}
-        old = self.observation("A", observation_key="older-fundamentals",
+        old = self.observation("ACCESSCORP", observation_key="older-fundamentals",
             observed_at=self.now - timedelta(days=1), inputs={"fundamentals": {
                 "pe_ratio": 20, "pb_ratio": 1, "updated_at": self.now.isoformat()}})
-        self.db.add_all([self.statement("A", self.now.year - 2), self.statement("A", self.now.year - 1),
-            StockPrice(stock_symbol="A", trade_date=date.today(), close_price=10)])
+        self.db.add_all([self.statement("ACCESSCORP", self.now.year - 2), self.statement("ACCESSCORP", self.now.year - 1),
+            StockPrice(stock_symbol="ACCESSCORP", trade_date=date.today(), close_price=10)])
         self.db.flush()
-        self.db.add(StockAnalysis(stock_symbol="A", observation_id=old.id, analysis_key="saved",
+        self.db.add(StockAnalysis(stock_symbol="ACCESSCORP", observation_id=old.id, analysis_key="saved",
                                  model_version="sector-pe-v1", generated_at=self.now, result={}))
         self.db.commit()
         queries = []
@@ -98,6 +115,35 @@ class DataQualityTests(unittest.TestCase):
         self.assertTrue(row["current_positive_pe_pb"])
         self.assertEqual(row["pe_freshness"], "unknown")
         self.assertFalse(row["pe_scored"])
+
+    def test_peer_preview_separates_exclusions_from_lost_or_changed_company_labels(self):
+        for sector, values in [
+            ("property", {"JBERGER": 20, "UPDC": 100, "UHREIT": 1, "SFSREIT": 2, "UPDCREIT": 3}),
+            ("comparison", {"UBA": 10, "GTCO": 10, "FCMB": 10, "WEMABANK": 15,
+                            "UNMATCHED1": 100, "UNMATCHED2": 100, "UNMATCHED3": 100}),
+        ]:
+            for symbol, value in values.items():
+                self.db.add(Stock(symbol=symbol, sector=sector, open_price=1, last_price=1))
+                self.observation(symbol, inputs={"sector": sector, "pe_ratio": value, "fundamentals": {
+                    "pe_ratio": value, "pb_ratio": value, "updated_at": self.now.isoformat()}})
+        # Opening prices are not required for valuation comparisons. Trusts
+        # still remain excluded from the company-share signal universe.
+        self.db.add(Stock(symbol="NREIT", sector="property", last_price=1))
+        self.observation("NREIT", inputs={"sector": "property", "pe_ratio": 5, "fundamentals": {
+            "pe_ratio": 5, "pb_ratio": 5, "updated_at": self.now.isoformat()}})
+        self.db.commit()
+        preview = data_quality_report(self.db, self.now)["company_peer_preview"]
+        scores = {r["symbol"]: r for r in preview["company_pe_peer_changes"]}
+        self.assertEqual(scores["UPDC"]["before"], 0)
+        self.assertIsNone(scores["UPDC"]["after"])
+        self.assertEqual(scores["UPDC"]["peers_after"], 1)
+        signals = {r["symbol"]: (r["before"], r["after"]) for r in preview["company_signal_changes"]}
+        self.assertEqual(signals["UPDC"], ("Sell", None))
+        self.assertEqual(signals["WEMABANK"], ("Buy", "Sell"))
+        self.assertEqual(preview["company_signals_before"], 6)
+        self.assertEqual(preview["company_signals_after"], 4)
+        self.assertIn({"symbol": "NREIT", "instrument_class": "fund_or_trust"}, preview["excluded_scored_instruments"])
+        self.assertIn("NREIT", preview["excluded_signal_symbols"])
 
     def test_stale_unknown_invalid_and_future_metadata(self):
         cases = {
