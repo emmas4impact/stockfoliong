@@ -3,6 +3,7 @@ import os
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import patch
 
 os.environ["DATABASE_URL"] = "sqlite://"
 os.environ["JWT_SECRET_KEY"] = "test-only-not-a-deployment-secret"
@@ -30,6 +31,46 @@ def statement(year=2025, **changes):
 
 
 class FinancialsTests(unittest.TestCase):
+    def test_market_ideas_endpoint_returns_cached_signals_without_provider_calls(self):
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        now = datetime.now(timezone.utc)
+        with Session(engine) as db:
+            for symbol, pe, pb in [("ACCESSCORP", 8, .8), ("GTCO", 10, 1),
+                                   ("FCMB", 10, 1), ("UBA", 12, 1.2)]:
+                db.add(Stock(symbol=symbol, sector="Banks", last_price=10))
+                db.add(FundamentalObservation(
+                    observation_key=f"{symbol}:fundamentals", stock_symbol=symbol,
+                    source="ngxpulse", observed_at=now - timedelta(hours=1),
+                    inputs={"fundamentals": {"pe_ratio": pe, "pb_ratio": pb,
+                                              "updated_at": now.isoformat()}}))
+                # A subsequent quote-only sync must not erase cached valuations.
+                db.add(FundamentalObservation(
+                    observation_key=f"{symbol}:quote", stock_symbol=symbol,
+                    source="ngx_doclib", observed_at=now, inputs={}))
+            db.commit()
+            main.app.dependency_overrides[get_db] = lambda: db
+            main.app.dependency_overrides[get_current_user] = lambda: User(
+                email="investor@example.test", password_hash="unused")
+            self.addCleanup(main.app.dependency_overrides.clear)
+
+            async def get():
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=main.app, raise_app_exceptions=False),
+                    base_url="http://test",
+                ) as client:
+                    return await client.get("/market/ideas?limit=4")
+
+            with patch("backend.app.ngx_client.requests.get", side_effect=AssertionError("No provider requests")):
+                response = asyncio.run(get())
+            self.assertEqual(response.status_code, 200, response.text)
+            payload = response.json()
+            self.assertEqual(payload["stocks_analyzed"], 4)
+            self.assertEqual({row["symbol"]: row["signal"] for row in payload["valuation_signals"]},
+                             {"ACCESSCORP": "Buy", "GTCO": "Hold", "FCMB": "Hold", "UBA": "Sell"})
+            self.assertTrue(all(row["peer_count"] == 3 for row in payload["valuation_signals"]))
+
     def test_home_peer_signals_use_current_positive_multiples(self):
         engine = create_engine("sqlite://")
         self.addCleanup(engine.dispose)
