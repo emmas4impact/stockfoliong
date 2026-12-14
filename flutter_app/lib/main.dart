@@ -5256,7 +5256,10 @@ class _PortfolioScreenState extends State<PortfolioScreen> {
                       onSelect: wide ? selectHolding : openMobileDetail,
                       onEdit: addHolding, onDelete: remove, onAdd: () => addHolding(),
                     );
-                    final allocation = PortfolioAllocation(holdings: holdings);
+                    final allocation = PortfolioAllocation(
+                      holdings: holdings,
+                      onSelect: wide ? selectHolding : openMobileDetail,
+                    );
                     if (!wide) return Column(children: [list, const SizedBox(height: 20), allocation]);
                     return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
                       Expanded(flex: 7, child: list),
@@ -5513,6 +5516,10 @@ class PortfolioHoldingDetail extends StatelessWidget {
                   spacing: 10,
                   runSpacing: 10,
                   children: [
+                    StockDetailValue(
+                      label: 'Units purchased',
+                      value: _shares.format(holding!.quantity),
+                    ),
                     StockDetailValue(
                       label: 'Amount invested',
                       value: moneyFormat.format(holding!.totalCost),
